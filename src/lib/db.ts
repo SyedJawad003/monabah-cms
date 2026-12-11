@@ -17,7 +17,9 @@ import { HttpError } from "@/lib/errors";
 
 type SqlRow = Record<string, SQLOutputValue>;
 
-export const storageDir = resolve(process.cwd(), "storage");
+export const storageDir = process.env.VERCEL
+  ? "/tmp/storage"
+  : resolve(process.cwd(), "storage");
 export const uploadsDir = resolve(storageDir, "uploads");
 mkdirSync(storageDir, { recursive: true });
 mkdirSync(uploadsDir, { recursive: true });
