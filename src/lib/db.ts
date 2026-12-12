@@ -46,8 +46,8 @@ async function seedProducts(client: PoolClient) {
     name,
     category,
     description,
-    price,
-    stock,
+    Number(price),
+    Number(stock),
     imageUrl,
     "active",
     timestamp,
@@ -55,7 +55,12 @@ async function seedProducts(client: PoolClient) {
   ]);
   const placeholders = rows.map((_, rowIndex) => {
     const offset = rowIndex * 12;
-    return `(${Array.from({ length: 12 }, (_value, columnIndex) => `$${offset + columnIndex + 1}`).join(", ")})`;
+    return `(${Array.from({ length: 12 }, (_value, columnIndex) => {
+      const parameter = `$${offset + columnIndex + 1}`;
+      if (columnIndex === 6) return `${parameter}::bigint`;
+      if (columnIndex === 7) return `${parameter}::integer`;
+      return parameter;
+    }).join(", ")})`;
   }).join(", ");
 
   await client.query(`
@@ -350,20 +355,20 @@ export async function saveProduct(input: ProductInput, id?: string) {
       if (id && existing) {
         const updated = await client.query(`
           UPDATE products
-          SET sku = $1, slug = $2, name = $3, category = $4, description = $5, price_cents = $6,
-              stock = $7, image_url = $8, status = $9, updated_at = $10
+          SET sku = $1, slug = $2, name = $3, category = $4, description = $5, price_cents = $6::bigint,
+              stock = $7::integer, image_url = $8, status = $9, updated_at = $10
           WHERE id = $11
           RETURNING *
         `, [
           input.sku, input.slug, input.name, input.category, input.description,
-          input.priceCents, input.stock, input.imageUrl, input.status, timestamp, id,
+          Number(input.priceCents), Number(input.stock), input.imageUrl, input.status, timestamp, id,
         ]);
         if (!updated.rows[0]) throw new HttpError(404, "Product not found.");
         if (existing.stock !== input.stock) {
           await client.query(`
             INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-            VALUES ($1, $2, $3, $4, $5, $6)
-          `, [randomUUID(), id, input.name, input.stock - existing.stock, "Product edit", timestamp]);
+            VALUES ($1, $2, $3, $4::integer, $5, $6)
+          `, [randomUUID(), id, input.name, Number(input.stock - existing.stock), "Product edit", timestamp]);
         }
         return toProduct(updated.rows[0]);
       }
@@ -372,11 +377,11 @@ export async function saveProduct(input: ProductInput, id?: string) {
       const created = await client.query(`
         INSERT INTO products
           (id, sku, slug, name, category, description, price_cents, stock, image_url, status, created_at, updated_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8::integer, $9, $10, $11, $12)
         RETURNING *
       `, [
         newId, input.sku, input.slug, input.name, input.category, input.description,
-        input.priceCents, input.stock, input.imageUrl, input.status, timestamp, timestamp,
+        Number(input.priceCents), Number(input.stock), input.imageUrl, input.status, timestamp, timestamp,
       ]);
       return toProduct(created.rows[0]);
     });
@@ -447,26 +452,26 @@ export function createOrder(input: NewOrderInput) {
     await client.query(`
       INSERT INTO orders
         (id, customer_name, email, phone, shipping_address, status, subtotal_cents, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, 'processing', $6, $7, $8)
+      VALUES ($1, $2, $3, $4, $5, 'processing', $6::bigint, $7, $8)
     `, [
       orderId, input.customerName, input.email, input.phone, input.shippingAddress,
-      subtotal, timestamp, timestamp,
+      Number(subtotal), timestamp, timestamp,
     ]);
 
     for (const [index, { product, quantity }] of items.entries()) {
       await client.query(`
         INSERT INTO order_items
           (id, order_id, product_id, product_name, sku, quantity, unit_price_cents, sort_order)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-      `, [randomUUID(), orderId, product.id, product.name, product.sku, quantity, product.priceCents, index]);
+        VALUES ($1, $2, $3, $4, $5, $6::integer, $7::bigint, $8::integer)
+      `, [randomUUID(), orderId, product.id, product.name, product.sku, Number(quantity), Number(product.priceCents), Number(index)]);
       await client.query(
-        "UPDATE products SET stock = stock - $1, updated_at = $2 WHERE id = $3",
-        [quantity, timestamp, product.id],
+        "UPDATE products SET stock = stock - $1::integer, updated_at = $2 WHERE id = $3",
+        [Number(quantity), timestamp, product.id],
       );
       await client.query(`
         INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
-      `, [randomUUID(), product.id, product.name, -quantity, `Order ${orderId}`, timestamp]);
+        VALUES ($1, $2, $3, $4::integer, $5, $6)
+      `, [randomUUID(), product.id, product.name, Number(-quantity), `Order ${orderId}`, timestamp]);
     }
     return getOrderFrom(client, orderId);
   });
@@ -500,13 +505,13 @@ export function transitionOrder(id: string, status: OrderStatus, trackingNumber:
         if (!productResult.rows[0]) continue;
         const product = toProduct(productResult.rows[0]);
         await client.query(
-          "UPDATE products SET stock = stock + $1, updated_at = $2 WHERE id = $3",
-          [item.quantity, timestamp, product.id],
+          "UPDATE products SET stock = stock + $1::integer, updated_at = $2 WHERE id = $3",
+          [Number(item.quantity), timestamp, product.id],
         );
         await client.query(`
           INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-          VALUES ($1, $2, $3, $4, $5, $6)
-        `, [randomUUID(), product.id, product.name, item.quantity, `Cancelled order ${id}`, timestamp]);
+          VALUES ($1, $2, $3, $4::integer, $5, $6)
+        `, [randomUUID(), product.id, product.name, Number(item.quantity), `Cancelled order ${id}`, timestamp]);
       }
     }
 
@@ -531,13 +536,13 @@ export function adjustInventory(productId: string, adjustment: number, reason: s
 
     const timestamp = new Date().toISOString();
     const updated = await client.query(
-      "UPDATE products SET stock = $1, updated_at = $2 WHERE id = $3 RETURNING *",
-      [nextStock, timestamp, productId],
+      "UPDATE products SET stock = $1::integer, updated_at = $2 WHERE id = $3 RETURNING *",
+      [Number(nextStock), timestamp, productId],
     );
     await client.query(`
       INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6)
-    `, [randomUUID(), productId, product.name, adjustment, reason, timestamp]);
+      VALUES ($1, $2, $3, $4::integer, $5, $6)
+    `, [randomUUID(), productId, product.name, Number(adjustment), reason, timestamp]);
     return toProduct(updated.rows[0]);
   });
 }
@@ -545,8 +550,8 @@ export function adjustInventory(productId: string, adjustment: number, reason: s
 export function getInventoryMovements(limit = 30) {
   return withDatabase(async (client) => {
     const { rows } = await client.query(
-      "SELECT * FROM inventory_movements ORDER BY created_at DESC LIMIT $1",
-      [limit],
+      "SELECT * FROM inventory_movements ORDER BY created_at DESC LIMIT $1::integer",
+      [Number(limit)],
     );
     return rows.map((row): InventoryMovement => ({
       id: text(row, "id"),
