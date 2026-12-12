@@ -1,4 +1,5 @@
 import { HttpError } from "@/lib/errors";
+import { isPublicBlobImageUrl } from "@/lib/blob";
 import type { ProductInput } from "@/lib/db";
 import { isRecord } from "@/lib/http";
 import type { ProductCategory, ProductStatus } from "@/lib/types";
@@ -30,7 +31,8 @@ export function parseProductInput(value: unknown): ProductInput {
     throw new HttpError(400, "Stock must be a whole number between 0 and 1,000,000.");
   }
   if (!/^\/products\/[a-z0-9-]+\.(svg|webp)$/.test(imageUrl) &&
-      !/^\/api\/uploads\/[0-9a-f-]+\.(png|jpg|webp)$/.test(imageUrl)) {
+      !/^\/api\/uploads\/[0-9a-f-]+\.(png|jpg|webp)$/.test(imageUrl) &&
+      !isPublicBlobImageUrl(imageUrl)) {
     throw new HttpError(400, "Upload a product image before saving.");
   }
 

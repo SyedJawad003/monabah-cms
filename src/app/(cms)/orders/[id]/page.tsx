@@ -7,13 +7,13 @@ type PageProps = { params: Promise<{ id: string }> };
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { id } = await params;
-  const order = getOrder(id);
+  const order = await getOrder(id);
   return { title: order ? `Order ${order.id}` : "Order not found" };
 }
 
 export default async function OrderPage({ params }: PageProps) {
   const { id } = await params;
-  const order = getOrder(id);
+  const order = await getOrder(id);
   if (!order) notFound();
   return <OrderDetails order={order} />;
 }

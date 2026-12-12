@@ -4,6 +4,7 @@ import { getInventoryMovements, listProducts } from "@/lib/db";
 
 export const metadata: Metadata = { title: "Inventory" };
 
-export default function InventoryPage() {
-  return <InventoryManager products={listProducts()} movements={getInventoryMovements()} />;
+export default async function InventoryPage() {
+  const [products, movements] = await Promise.all([listProducts(), getInventoryMovements()]);
+  return <InventoryManager products={products} movements={movements} />;
 }

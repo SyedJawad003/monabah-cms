@@ -1,6 +1,6 @@
 # MONABAH CMS
 
-This is a separate admin application with its own SQLite database and image storage. Its read-only public catalog API serves active bag products and published product images to the storefront; hoodie products, administrator APIs, drafts, inventory counts, and orders remain private.
+This is a separate admin application backed by Neon PostgreSQL and Vercel Blob. Its read-only public catalog API serves active bag products and published product images to integrations; the storefront reads the catalog and order status/items directly from the same Neon database. Hoodie products, administrator APIs, drafts, inventory counts, and customer order details remain private. The CMS creates its tables on first database access and seeds the six sample bags only when the products table is empty.
 
 ## Run locally
 
@@ -12,15 +12,15 @@ npm install
 Copy-Item .env.example .env.local
 ```
 
-Edit `.env.local` and set a unique `CMS_ADMIN_PASSWORD` (at least 16 characters) and `CMS_SESSION_SECRET` (at least 32 random characters). Start the CMS:
+Edit `.env.local` and set a unique `CMS_ADMIN_PASSWORD` (at least 16 characters), `CMS_SESSION_SECRET` (at least 32 random characters), your Neon `DATABASE_URL`, and your Vercel Blob `BLOB_READ_WRITE_TOKEN`. Start the CMS:
 
 ```powershell
 npm run dev
 ```
 
-Open `http://localhost:3001`. The first run seeds six MONABAH bags at PKR 2,000 each with one unit in stock. Point the storefront's `CMS_API_URL` at this CMS origin; the storefront then reads active bag catalog changes directly on each request. Hoodies remain marked “Coming soon” on the storefront. Orders are still entered manually, and the storefront's email checkout does not create CMS orders.
+Open `http://localhost:3001`. On an empty database, the first run seeds six MONABAH bags at PKR 2,000 each with one unit in stock. Product uploads are stored as public Vercel Blob images, and their returned URLs are saved with the product in PostgreSQL. Configure the storefront's `DATABASE_URL` to use this same Neon database; the storefront reads active catalog changes directly on each request. Hoodies remain marked “Coming soon” on the storefront. Orders are still entered manually, and the storefront's email checkout does not create CMS orders.
 
-If the storefront is running locally, set `CMS_API_URL` in the repository-root `.env.local` to this CMS origin and restart the storefront. If the CMS is using a different port, use that origin instead.
+If the storefront is running locally, set `DATABASE_URL` in the repository-root `.env.local` to the same Neon connection string used by this CMS and restart the storefront.
 
 ## Local checks
 
@@ -32,4 +32,4 @@ npm run build
 
 ## Deployment notes
 
-Deploy this project separately from the storefront on persistent Node.js hosting. Persist the `storage/` directory; it contains the SQLite database and uploaded product images. Set the storefront's server-side `CMS_API_URL` to this CMS origin so the storefront can reach its public catalog API. Keep administrator routes behind HTTPS and the configured password; only active product details and images are publicly served. Do not deploy this local SQLite setup to an ephemeral/serverless filesystem. Store CMS secrets and the storefront API URL in the hosting provider's environment settings, not in source control.
+Deploy this project separately from the storefront and configure `DATABASE_URL`, `BLOB_READ_WRITE_TOKEN`, `CMS_ADMIN_PASSWORD`, and `CMS_SESSION_SECRET` in the hosting provider's environment settings. Configure the storefront's `DATABASE_URL` to the same Neon database. Keep administrator routes behind HTTPS and the configured password; only active product details and images are publicly served. No local database or persistent filesystem is required.

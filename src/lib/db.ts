@@ -1,7 +1,7 @@
-import { mkdirSync } from "node:fs";
-import { resolve } from "node:path";
-import { DatabaseSync, type SQLOutputValue } from "node:sqlite";
 import { randomUUID } from "node:crypto";
+import { Pool, type PoolClient } from "@neondatabase/serverless";
+import { HttpError } from "@/lib/errors";
+import { blobFilename } from "@/lib/blob";
 import type {
   DashboardData,
   InventoryMovement,
@@ -13,85 +13,23 @@ import type {
   ProductCategory,
   ProductStatus,
 } from "@/lib/types";
-import { HttpError } from "@/lib/errors";
 
-type SqlRow = Record<string, SQLOutputValue>;
+type DbRow = Record<string, unknown>;
 
-export const storageDir = process.env.VERCEL
-  ? "/tmp/storage"
-  : resolve(process.cwd(), "storage");
-export const uploadsDir = resolve(storageDir, "uploads");
-mkdirSync(storageDir, { recursive: true });
-mkdirSync(uploadsDir, { recursive: true });
+type CmsGlobal = typeof globalThis & {
+  monabahCmsSchemaReady?: Promise<void>;
+};
 
-type CmsGlobal = typeof globalThis & { monabahCmsDatabase?: DatabaseSync };
 const globalForCms = globalThis as CmsGlobal;
+const orderStatuses: OrderStatus[] = ["processing", "shipped", "delivered", "cancelled"];
 
-function database() {
-  if (globalForCms.monabahCmsDatabase) return globalForCms.monabahCmsDatabase;
-
-  const db = new DatabaseSync(resolve(storageDir, "monabah-cms.sqlite"));
-  db.exec("PRAGMA foreign_keys = ON;");
-  db.exec("PRAGMA journal_mode = WAL;");
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS products (
-      id TEXT PRIMARY KEY,
-      sku TEXT NOT NULL UNIQUE,
-      slug TEXT NOT NULL UNIQUE,
-      name TEXT NOT NULL,
-      category TEXT NOT NULL CHECK (category IN ('Bags', 'Hoodies')),
-      description TEXT NOT NULL,
-      price_cents INTEGER NOT NULL CHECK (price_cents >= 0),
-      stock INTEGER NOT NULL CHECK (stock >= 0),
-      image_url TEXT NOT NULL,
-      status TEXT NOT NULL CHECK (status IN ('active', 'draft')),
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS orders (
-      id TEXT PRIMARY KEY,
-      customer_name TEXT NOT NULL,
-      email TEXT NOT NULL,
-      phone TEXT NOT NULL,
-      shipping_address TEXT NOT NULL,
-      status TEXT NOT NULL CHECK (status IN ('processing', 'shipped', 'delivered', 'cancelled')),
-      subtotal_cents INTEGER NOT NULL CHECK (subtotal_cents >= 0),
-      tracking_number TEXT,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL,
-      shipped_at TEXT,
-      delivered_at TEXT
-    );
-    CREATE TABLE IF NOT EXISTS order_items (
-      id TEXT PRIMARY KEY,
-      order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
-      product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
-      product_name TEXT NOT NULL,
-      sku TEXT NOT NULL,
-      quantity INTEGER NOT NULL CHECK (quantity > 0),
-      unit_price_cents INTEGER NOT NULL CHECK (unit_price_cents >= 0)
-    );
-    CREATE TABLE IF NOT EXISTS inventory_movements (
-      id TEXT PRIMARY KEY,
-      product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
-      product_name TEXT NOT NULL,
-      adjustment INTEGER NOT NULL,
-      reason TEXT NOT NULL,
-      created_at TEXT NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS orders_status_created_at ON orders(status, created_at);
-    CREATE INDEX IF NOT EXISTS movements_created_at ON inventory_movements(created_at);
-  `);
-
-  seedProducts(db);
-  globalForCms.monabahCmsDatabase = db;
-  return db;
+function databaseUrl() {
+  const url = process.env.DATABASE_URL;
+  if (!url) throw new Error("DATABASE_URL is not configured for the MONABAH CMS.");
+  return url;
 }
 
-function seedProducts(db: DatabaseSync) {
-  const count = Number(db.prepare("SELECT COUNT(*) AS count FROM products").get()?.count ?? 0);
-  if (count > 0) return;
-
+async function seedProducts(client: PoolClient) {
   const products = [
     ["MON-BAG-001", "amara-bow-tote", "The Amara Bow Tote", "Bags", "A softly structured ivory bag with a sculpted top handle, a sweet bow detail, and a playful hanging charm.", 200000, 1, "/products/mb-1.webp"],
     ["MON-BAG-002", "noir-check-satchel", "The Noir Check Satchel", "Bags", "A compact, structured bag with a bold black-and-cream check pattern and polished gold-tone accents.", 200000, 1, "/products/mb-2.webp"],
@@ -100,31 +38,176 @@ function seedProducts(db: DatabaseSync) {
     ["MON-BAG-005", "ribbon-hobo-bag", "The Ribbon Hobo Bag", "Bags", "A relaxed, gently curved shoulder bag with a signature ribbon accent and polished hardware, shown in classic and statement colors.", 200000, 1, "/products/mb-5.webp"],
     ["MON-BAG-006", "quilted-charm-bag", "The Quilted Charm Bag", "Bags", "A structured blue quilted bag with top handles, a long shoulder strap, and a playful plush charm.", 200000, 1, "/products/mb-6.webp"],
   ] as const;
-  const insert = db.prepare(`
+  const timestamp = new Date().toISOString();
+  const rows = products.map(([sku, slug, name, category, description, price, stock, imageUrl]) => [
+    randomUUID(),
+    sku,
+    slug,
+    name,
+    category,
+    description,
+    price,
+    stock,
+    imageUrl,
+    "active",
+    timestamp,
+    timestamp,
+  ]);
+  const placeholders = rows.map((_, rowIndex) => {
+    const offset = rowIndex * 12;
+    return `(${Array.from({ length: 12 }, (_value, columnIndex) => `$${offset + columnIndex + 1}`).join(", ")})`;
+  }).join(", ");
+
+  await client.query(`
     INSERT INTO products
       (id, sku, slug, name, category, description, price_cents, stock, image_url, status, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
-  `);
-  const timestamp = new Date().toISOString();
-  for (const [sku, slug, name, category, description, price, stock, imageUrl] of products) {
-    insert.run(randomUUID(), sku, slug, name, category, description, price, stock, imageUrl, timestamp, timestamp);
+    SELECT seed.*
+    FROM (VALUES ${placeholders}) AS seed
+      (id, sku, slug, name, category, description, price_cents, stock, image_url, status, created_at, updated_at)
+    WHERE NOT EXISTS (SELECT 1 FROM products)
+    ON CONFLICT (sku) DO NOTHING
+  `, rows.flat());
+}
+
+async function initializeSchema(client: PoolClient) {
+  await client.query("BEGIN");
+  try {
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS products (
+        id TEXT PRIMARY KEY,
+        sku TEXT NOT NULL UNIQUE,
+        slug TEXT NOT NULL UNIQUE,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL CHECK (category IN ('Bags', 'Hoodies')),
+        description TEXT NOT NULL,
+        price_cents BIGINT NOT NULL CHECK (price_cents >= 0),
+        stock INTEGER NOT NULL CHECK (stock >= 0),
+        image_url TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('active', 'draft')),
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS orders (
+        id TEXT PRIMARY KEY,
+        customer_name TEXT NOT NULL,
+        email TEXT NOT NULL,
+        phone TEXT NOT NULL,
+        shipping_address TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('processing', 'shipped', 'delivered', 'cancelled')),
+        subtotal_cents BIGINT NOT NULL CHECK (subtotal_cents >= 0),
+        tracking_number TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        shipped_at TEXT,
+        delivered_at TEXT
+      )
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS order_items (
+        id TEXT PRIMARY KEY,
+        order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+        product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
+        product_name TEXT NOT NULL,
+        sku TEXT NOT NULL,
+        quantity INTEGER NOT NULL CHECK (quantity > 0),
+        unit_price_cents BIGINT NOT NULL CHECK (unit_price_cents >= 0),
+        sort_order INTEGER NOT NULL DEFAULT 0
+      )
+    `);
+    await client.query(`
+      ALTER TABLE order_items
+      ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS inventory_movements (
+        id TEXT PRIMARY KEY,
+        product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
+        product_name TEXT NOT NULL,
+        adjustment INTEGER NOT NULL,
+        reason TEXT NOT NULL,
+        created_at TEXT NOT NULL
+      )
+    `);
+    await client.query("CREATE INDEX IF NOT EXISTS orders_status_created_at ON orders(status, created_at)");
+    await client.query("CREATE INDEX IF NOT EXISTS movements_created_at ON inventory_movements(created_at)");
+    await seedProducts(client);
+    await client.query("COMMIT");
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      console.error("CMS schema initialization rollback failed:", rollbackError);
+    }
+    throw error;
   }
 }
 
-function text(row: SqlRow, key: string) {
+async function ensureSchema(client: PoolClient) {
+  if (!globalForCms.monabahCmsSchemaReady) {
+    const ready = initializeSchema(client);
+    globalForCms.monabahCmsSchemaReady = ready;
+    void ready.catch(() => {
+      if (globalForCms.monabahCmsSchemaReady === ready) {
+        globalForCms.monabahCmsSchemaReady = undefined;
+      }
+    });
+  }
+  await globalForCms.monabahCmsSchemaReady;
+}
+
+async function withDatabase<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+  const pool = new Pool({ connectionString: databaseUrl() });
+  let client: PoolClient | undefined;
+  try {
+    client = await pool.connect();
+    await ensureSchema(client);
+    return await work(client);
+  } finally {
+    client?.release();
+    await pool.end();
+  }
+}
+
+async function withTransaction<T>(work: (client: PoolClient) => Promise<T>): Promise<T> {
+  return withDatabase(async (client) => {
+    await client.query("BEGIN");
+    let transactionStarted = true;
+    try {
+      const result = await work(client);
+      await client.query("COMMIT");
+      transactionStarted = false;
+      return result;
+    } catch (error) {
+      if (transactionStarted) {
+        try {
+          await client.query("ROLLBACK");
+        } catch (rollbackError) {
+          console.error("CMS transaction rollback failed:", rollbackError);
+        }
+      }
+      throw error;
+    }
+  });
+}
+
+function text(row: DbRow, key: string) {
   return String(row[key] ?? "");
 }
 
-function nullableText(row: SqlRow, key: string) {
+function nullableText(row: DbRow, key: string) {
   const value = row[key];
   return value === null || value === undefined ? null : String(value);
 }
 
-function numeric(row: SqlRow, key: string) {
-  return Number(row[key] ?? 0);
+function numeric(row: DbRow, key: string) {
+  const value = Number(row[key] ?? 0);
+  if (!Number.isSafeInteger(value)) throw new Error(`The CMS database returned an invalid ${key} value.`);
+  return value;
 }
 
-function toProduct(row: SqlRow): Product {
+function toProduct(row: DbRow): Product {
   return {
     id: text(row, "id"),
     sku: text(row, "sku"),
@@ -141,7 +224,7 @@ function toProduct(row: SqlRow): Product {
   };
 }
 
-function toOrderSummary(row: SqlRow): OrderSummary {
+function toOrderSummary(row: DbRow): OrderSummary {
   return {
     id: text(row, "id"),
     customerName: text(row, "customer_name"),
@@ -159,7 +242,7 @@ function toOrderSummary(row: SqlRow): OrderSummary {
   };
 }
 
-function toOrderItem(row: SqlRow): OrderItem {
+function toOrderItem(row: DbRow): OrderItem {
   return {
     id: text(row, "id"),
     productId: nullableText(row, "product_id"),
@@ -170,128 +253,154 @@ function toOrderItem(row: SqlRow): OrderItem {
   };
 }
 
-function withTransaction<T>(work: () => T): T {
-  const db = database();
-  db.exec("BEGIN IMMEDIATE");
-  try {
-    const result = work();
-    db.exec("COMMIT");
-    return result;
-  } catch (error) {
-    db.exec("ROLLBACK");
-    throw error;
-  }
-}
-
-export function listProducts(filters: { query?: string; category?: string; status?: string } = {}) {
+async function listProductsFrom(
+  client: PoolClient,
+  filters: { query?: string; category?: string; status?: string } = {},
+) {
   const clauses: string[] = [];
-  const values: string[] = [];
+  const values: unknown[] = [];
   if (filters.query) {
-    clauses.push("(name LIKE ? OR sku LIKE ?)");
-    values.push(`%${filters.query}%`, `%${filters.query}%`);
+    values.push(`%${filters.query}%`);
+    const parameter = `$${values.length}`;
+    clauses.push(`(name ILIKE ${parameter} OR sku ILIKE ${parameter})`);
   }
   if (filters.category === "Bags" || filters.category === "Hoodies") {
-    clauses.push("category = ?");
     values.push(filters.category);
+    clauses.push(`category = $${values.length}`);
   }
   if (filters.status === "active" || filters.status === "draft") {
-    clauses.push("status = ?");
     values.push(filters.status);
+    clauses.push(`status = $${values.length}`);
   }
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-  return database()
-    .prepare(`SELECT * FROM products ${where} ORDER BY updated_at DESC, name`)
-    .all(...values)
-    .map((row) => toProduct(row as SqlRow));
+  const { rows } = await client.query(
+    `SELECT * FROM products ${where} ORDER BY updated_at DESC, name`,
+    values,
+  );
+  return rows.map((row) => toProduct(row));
 }
 
-export function getProduct(id: string) {
-  const row = database().prepare("SELECT * FROM products WHERE id = ?").get(id);
-  return row ? toProduct(row as SqlRow) : null;
+async function getProductFrom(client: PoolClient, id: string, forUpdate = false) {
+  const { rows } = await client.query(
+    `SELECT * FROM products WHERE id = $1${forUpdate ? " FOR UPDATE" : ""}`,
+    [id],
+  );
+  return rows[0] ? toProduct(rows[0]) : null;
 }
 
-export type ProductInput = Omit<Product, "id" | "createdAt" | "updatedAt">;
-
-export function saveProduct(input: ProductInput, id?: string) {
-  return withTransaction(() => {
-    const db = database();
-    const timestamp = new Date().toISOString();
-    const existing = id ? getProduct(id) : null;
-    if (id && !existing) throw new HttpError(404, "Product not found.");
-
-    const duplicate = db
-      .prepare("SELECT id FROM products WHERE (sku = ? OR slug = ?) AND id != ?")
-      .get(input.sku, input.slug, id ?? "");
-    if (duplicate) throw new HttpError(409, "That SKU or product URL is already in use.");
-
-    if (id && existing) {
-      db.prepare(`
-        UPDATE products
-        SET sku = ?, slug = ?, name = ?, category = ?, description = ?, price_cents = ?,
-            stock = ?, image_url = ?, status = ?, updated_at = ?
-        WHERE id = ?
-      `).run(
-        input.sku, input.slug, input.name, input.category, input.description,
-        input.priceCents, input.stock, input.imageUrl, input.status, timestamp, id,
-      );
-      if (existing.stock !== input.stock) {
-        db.prepare(`
-          INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-          VALUES (?, ?, ?, ?, ?, ?)
-        `).run(randomUUID(), id, input.name, input.stock - existing.stock, "Product edit", timestamp);
-      }
-      return getProduct(id)!;
-    }
-
-    const newId = randomUUID();
-    db.prepare(`
-      INSERT INTO products
-        (id, sku, slug, name, category, description, price_cents, stock, image_url, status, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(
-      newId, input.sku, input.slug, input.name, input.category, input.description,
-      input.priceCents, input.stock, input.imageUrl, input.status, timestamp, timestamp,
-    );
-    return getProduct(newId)!;
-  });
-}
-
-export function deleteProduct(id: string) {
-  const result = database().prepare("DELETE FROM products WHERE id = ?").run(id);
-  if (Number(result.changes) === 0) throw new HttpError(404, "Product not found.");
-}
-
-export function listOrders(status?: string) {
-  const where = ["processing", "shipped", "delivered", "cancelled"].includes(status ?? "")
-    ? "WHERE o.status = ?"
-    : "";
-  const statement = database().prepare(`
-    SELECT o.*, COUNT(i.id) AS item_count
+async function listOrdersFrom(client: PoolClient, status?: string) {
+  const filteredStatus = orderStatuses.includes(status as OrderStatus) ? status : undefined;
+  const where = filteredStatus ? "WHERE o.status = $1" : "";
+  const { rows } = await client.query(`
+    SELECT o.*, COUNT(i.id)::bigint AS item_count
     FROM orders o
     LEFT JOIN order_items i ON i.order_id = o.id
     ${where}
     GROUP BY o.id
     ORDER BY o.created_at DESC
-  `);
-  const rows = where ? statement.all(status!) : statement.all();
-  return rows.map((row) => toOrderSummary(row as SqlRow));
+  `, filteredStatus ? [filteredStatus] : []);
+  return rows.map((row) => toOrderSummary(row));
 }
 
-export function getOrder(id: string): OrderDetail | null {
-  const row = database().prepare(`
-    SELECT o.*, COUNT(i.id) AS item_count
+async function getOrderFrom(client: PoolClient, id: string): Promise<OrderDetail | null> {
+  const { rows } = await client.query(`
+    SELECT o.*, COUNT(i.id)::bigint AS item_count
     FROM orders o
     LEFT JOIN order_items i ON i.order_id = o.id
-    WHERE o.id = ?
+    WHERE o.id = $1
     GROUP BY o.id
-  `).get(id);
-  if (!row) return null;
-  const order = toOrderSummary(row as SqlRow);
-  const items = database()
-    .prepare("SELECT * FROM order_items WHERE order_id = ? ORDER BY rowid")
-    .all(id)
-    .map((item) => toOrderItem(item as SqlRow));
-  return { ...order, items };
+  `, [id]);
+  if (!rows[0]) return null;
+
+  const order = toOrderSummary(rows[0]);
+  const itemsResult = await client.query(
+    "SELECT * FROM order_items WHERE order_id = $1 ORDER BY sort_order, id",
+    [id],
+  );
+  return { ...order, items: itemsResult.rows.map((item) => toOrderItem(item)) };
+}
+
+export function listProducts(filters: { query?: string; category?: string; status?: string } = {}) {
+  return withDatabase((client) => listProductsFrom(client, filters));
+}
+
+export function getProduct(id: string) {
+  return withDatabase((client) => getProductFrom(client, id));
+}
+
+export type ProductInput = Omit<Product, "id" | "createdAt" | "updatedAt">;
+
+function isUniqueViolation(error: unknown) {
+  return typeof error === "object" && error !== null && "code" in error && error.code === "23505";
+}
+
+export async function saveProduct(input: ProductInput, id?: string) {
+  try {
+    return await withTransaction(async (client) => {
+      const timestamp = new Date().toISOString();
+      const existing = id ? await getProductFrom(client, id, true) : null;
+      if (id && !existing) throw new HttpError(404, "Product not found.");
+
+      const duplicate = await client.query(
+        "SELECT id FROM products WHERE (sku = $1 OR slug = $2) AND id <> $3 LIMIT 1",
+        [input.sku, input.slug, id ?? ""],
+      );
+      if (duplicate.rows.length) throw new HttpError(409, "That SKU or product URL is already in use.");
+
+      if (id && existing) {
+        const updated = await client.query(`
+          UPDATE products
+          SET sku = $1, slug = $2, name = $3, category = $4, description = $5, price_cents = $6,
+              stock = $7, image_url = $8, status = $9, updated_at = $10
+          WHERE id = $11
+          RETURNING *
+        `, [
+          input.sku, input.slug, input.name, input.category, input.description,
+          input.priceCents, input.stock, input.imageUrl, input.status, timestamp, id,
+        ]);
+        if (!updated.rows[0]) throw new HttpError(404, "Product not found.");
+        if (existing.stock !== input.stock) {
+          await client.query(`
+            INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
+            VALUES ($1, $2, $3, $4, $5, $6)
+          `, [randomUUID(), id, input.name, input.stock - existing.stock, "Product edit", timestamp]);
+        }
+        return toProduct(updated.rows[0]);
+      }
+
+      const newId = randomUUID();
+      const created = await client.query(`
+        INSERT INTO products
+          (id, sku, slug, name, category, description, price_cents, stock, image_url, status, created_at, updated_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+        RETURNING *
+      `, [
+        newId, input.sku, input.slug, input.name, input.category, input.description,
+        input.priceCents, input.stock, input.imageUrl, input.status, timestamp, timestamp,
+      ]);
+      return toProduct(created.rows[0]);
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      throw new HttpError(409, "That SKU or product URL is already in use.");
+    }
+    throw error;
+  }
+}
+
+export async function deleteProduct(id: string) {
+  await withDatabase(async (client) => {
+    const result = await client.query("DELETE FROM products WHERE id = $1", [id]);
+    if (result.rowCount === 0) throw new HttpError(404, "Product not found.");
+  });
+}
+
+export function listOrders(status?: string) {
+  return withDatabase((client) => listOrdersFrom(client, status));
+}
+
+export function getOrder(id: string) {
+  return withDatabase((client) => getOrderFrom(client, id));
 }
 
 export type NewOrderInput = {
@@ -303,17 +412,28 @@ export type NewOrderInput = {
 };
 
 export function createOrder(input: NewOrderInput) {
-  return withTransaction(() => {
-    const db = database();
+  return withTransaction(async (client) => {
     const timestamp = new Date().toISOString();
     const orderId = `MB-${Date.now().toString(36).toUpperCase()}-${randomUUID().slice(0, 4).toUpperCase()}`;
     const merged = new Map<string, number>();
     for (const item of input.items) {
       merged.set(item.productId, (merged.get(item.productId) ?? 0) + item.quantity);
     }
+
+    const productRows = await client.query(
+      "SELECT * FROM products WHERE id = ANY($1::text[]) FOR UPDATE",
+      [[...merged.keys()]],
+    );
+    const products = new Map<string, Product>();
+    for (const row of productRows.rows) {
+      const product = toProduct(row);
+      products.set(product.id, product);
+    }
+
     let subtotal = 0;
-    const rows = [...merged.entries()].map(([productId, quantity]) => {
-      const product = getProduct(productId);
+    const items: { product: Product; quantity: number }[] = [];
+    for (const [productId, quantity] of merged) {
+      const product = products.get(productId);
       if (!product || product.status !== "active") {
         throw new HttpError(400, "An order item is no longer available.");
       }
@@ -321,45 +441,44 @@ export function createOrder(input: NewOrderInput) {
         throw new HttpError(409, `${product.name} only has ${product.stock} in stock.`);
       }
       subtotal += product.priceCents * quantity;
-      return { product, quantity };
-    });
+      items.push({ product, quantity });
+    }
 
-    db.prepare(`
+    await client.query(`
       INSERT INTO orders
         (id, customer_name, email, phone, shipping_address, status, subtotal_cents, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, 'processing', ?, ?, ?)
-    `).run(
+      VALUES ($1, $2, $3, $4, $5, 'processing', $6, $7, $8)
+    `, [
       orderId, input.customerName, input.email, input.phone, input.shippingAddress,
       subtotal, timestamp, timestamp,
-    );
+    ]);
 
-    const insertItem = db.prepare(`
-      INSERT INTO order_items (id, order_id, product_id, product_name, sku, quantity, unit_price_cents)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const updateStock = db.prepare("UPDATE products SET stock = stock - ?, updated_at = ? WHERE id = ?");
-    const insertMovement = db.prepare(`
-      INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    for (const { product, quantity } of rows) {
-      insertItem.run(randomUUID(), orderId, product.id, product.name, product.sku, quantity, product.priceCents);
-      updateStock.run(quantity, timestamp, product.id);
-      insertMovement.run(randomUUID(), product.id, product.name, -quantity, `Order ${orderId}`, timestamp);
+    for (const [index, { product, quantity }] of items.entries()) {
+      await client.query(`
+        INSERT INTO order_items
+          (id, order_id, product_id, product_name, sku, quantity, unit_price_cents, sort_order)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      `, [randomUUID(), orderId, product.id, product.name, product.sku, quantity, product.priceCents, index]);
+      await client.query(
+        "UPDATE products SET stock = stock - $1, updated_at = $2 WHERE id = $3",
+        [quantity, timestamp, product.id],
+      );
+      await client.query(`
+        INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
+      `, [randomUUID(), product.id, product.name, -quantity, `Order ${orderId}`, timestamp]);
     }
-    return getOrder(orderId)!;
+    return getOrderFrom(client, orderId);
   });
 }
 
-export function transitionOrder(
-  id: string,
-  status: OrderStatus,
-  trackingNumber: string | null,
-) {
-  return withTransaction(() => {
-    const db = database();
-    const order = getOrder(id);
+export function transitionOrder(id: string, status: OrderStatus, trackingNumber: string | null) {
+  return withTransaction(async (client) => {
+    const lock = await client.query("SELECT id FROM orders WHERE id = $1 FOR UPDATE", [id]);
+    if (!lock.rows.length) throw new HttpError(404, "Order not found.");
+    const order = await getOrderFrom(client, id);
     if (!order) throw new HttpError(404, "Order not found.");
+
     const transitions: Record<OrderStatus, OrderStatus[]> = {
       processing: ["shipped", "cancelled"],
       shipped: ["delivered"],
@@ -369,92 +488,117 @@ export function transitionOrder(
     if (!transitions[order.status].includes(status)) {
       throw new HttpError(409, `An order cannot move from ${order.status} to ${status}.`);
     }
+
     const timestamp = new Date().toISOString();
     if (status === "cancelled") {
-      const restore = db.prepare("UPDATE products SET stock = stock + ?, updated_at = ? WHERE id = ?");
-      const movement = db.prepare(`
-        INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-        VALUES (?, ?, ?, ?, ?, ?)
-      `);
       for (const item of order.items) {
         if (!item.productId) continue;
-        const product = getProduct(item.productId);
-        if (!product) continue;
-        restore.run(item.quantity, timestamp, product.id);
-        movement.run(randomUUID(), product.id, product.name, item.quantity, `Cancelled order ${id}`, timestamp);
+        const productResult = await client.query(
+          "SELECT * FROM products WHERE id = $1 FOR UPDATE",
+          [item.productId],
+        );
+        if (!productResult.rows[0]) continue;
+        const product = toProduct(productResult.rows[0]);
+        await client.query(
+          "UPDATE products SET stock = stock + $1, updated_at = $2 WHERE id = $3",
+          [item.quantity, timestamp, product.id],
+        );
+        await client.query(`
+          INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
+          VALUES ($1, $2, $3, $4, $5, $6)
+        `, [randomUUID(), product.id, product.name, item.quantity, `Cancelled order ${id}`, timestamp]);
       }
     }
-    db.prepare(`
+
+    await client.query(`
       UPDATE orders
-      SET status = ?, tracking_number = COALESCE(?, tracking_number), updated_at = ?,
-          shipped_at = CASE WHEN ? = 'shipped' THEN ? ELSE shipped_at END,
-          delivered_at = CASE WHEN ? = 'delivered' THEN ? ELSE delivered_at END
-      WHERE id = ?
-    `).run(status, trackingNumber, timestamp, status, timestamp, status, timestamp, id);
-    return getOrder(id)!;
+      SET status = $1, tracking_number = COALESCE($2, tracking_number), updated_at = $3,
+          shipped_at = CASE WHEN $1 = 'shipped' THEN $3 ELSE shipped_at END,
+          delivered_at = CASE WHEN $1 = 'delivered' THEN $3 ELSE delivered_at END
+      WHERE id = $4
+    `, [status, trackingNumber, timestamp, id]);
+    return getOrderFrom(client, id);
   });
 }
 
 export function adjustInventory(productId: string, adjustment: number, reason: string) {
-  return withTransaction(() => {
-    const product = getProduct(productId);
-    if (!product) throw new HttpError(404, "Product not found.");
+  return withTransaction(async (client) => {
+    const productResult = await client.query("SELECT * FROM products WHERE id = $1 FOR UPDATE", [productId]);
+    if (!productResult.rows[0]) throw new HttpError(404, "Product not found.");
+    const product = toProduct(productResult.rows[0]);
     const nextStock = product.stock + adjustment;
     if (nextStock < 0) throw new HttpError(409, "Inventory cannot go below zero.");
+
     const timestamp = new Date().toISOString();
-    const db = database();
-    db.prepare("UPDATE products SET stock = ?, updated_at = ? WHERE id = ?")
-      .run(nextStock, timestamp, productId);
-    db.prepare(`
+    const updated = await client.query(
+      "UPDATE products SET stock = $1, updated_at = $2 WHERE id = $3 RETURNING *",
+      [nextStock, timestamp, productId],
+    );
+    await client.query(`
       INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(randomUUID(), productId, product.name, adjustment, reason, timestamp);
-    return getProduct(productId)!;
+      VALUES ($1, $2, $3, $4, $5, $6)
+    `, [randomUUID(), productId, product.name, adjustment, reason, timestamp]);
+    return toProduct(updated.rows[0]);
   });
 }
 
-export function getInventoryMovements(limit = 30): InventoryMovement[] {
-  return database()
-    .prepare("SELECT * FROM inventory_movements ORDER BY created_at DESC LIMIT ?")
-    .all(limit)
-    .map((row) => {
-      const movement = row as SqlRow;
-      return {
-        id: text(movement, "id"),
-        productId: nullableText(movement, "product_id"),
-        productName: text(movement, "product_name"),
-        adjustment: numeric(movement, "adjustment"),
-        reason: text(movement, "reason"),
-        createdAt: text(movement, "created_at"),
-      };
-    });
+export function getInventoryMovements(limit = 30) {
+  return withDatabase(async (client) => {
+    const { rows } = await client.query(
+      "SELECT * FROM inventory_movements ORDER BY created_at DESC LIMIT $1",
+      [limit],
+    );
+    return rows.map((row): InventoryMovement => ({
+      id: text(row, "id"),
+      productId: nullableText(row, "product_id"),
+      productName: text(row, "product_name"),
+      adjustment: numeric(row, "adjustment"),
+      reason: text(row, "reason"),
+      createdAt: text(row, "created_at"),
+    }));
+  });
 }
 
-export function getDashboardData(): DashboardData {
-  const db = database();
-  const products = listProducts();
-  const orderCounts = {
-    processing: 0,
-    shipped: 0,
-    delivered: 0,
-    cancelled: 0,
-  };
-  for (const row of db.prepare("SELECT status, COUNT(*) AS count FROM orders GROUP BY status").all()) {
-    const item = row as SqlRow;
-    const status = text(item, "status") as OrderStatus;
-    orderCounts[status] = numeric(item, "count");
-  }
-  const lowStockProducts = products.filter((product) => product.status === "active" && product.stock <= 5);
-  const recentOrders = listOrders().slice(0, 6);
-  return {
-    products: {
-      total: products.length,
-      active: products.filter((product) => product.status === "active").length,
-      lowStock: lowStockProducts.length,
-      units: products.reduce((sum, product) => sum + product.stock, 0),
-    },
-    orders: orderCounts,
-    recentOrders,
-    lowStockProducts,
-  };
+export function getDashboardData(): Promise<DashboardData> {
+  return withDatabase(async (client) => {
+    const [products, recentOrders, orderRows] = await Promise.all([
+      listProductsFrom(client),
+      listOrdersFrom(client),
+      client.query("SELECT status, COUNT(*)::bigint AS count FROM orders GROUP BY status"),
+    ]);
+    const orderCounts: DashboardData["orders"] = {
+      processing: 0,
+      shipped: 0,
+      delivered: 0,
+      cancelled: 0,
+    };
+    for (const row of orderRows.rows) {
+      const status = text(row, "status") as OrderStatus;
+      orderCounts[status] = numeric(row, "count");
+    }
+    const lowStockProducts = products.filter((product) => product.status === "active" && product.stock <= 5);
+    return {
+      products: {
+        total: products.length,
+        active: products.filter((product) => product.status === "active").length,
+        lowStock: lowStockProducts.length,
+        units: products.reduce((sum, product) => sum + product.stock, 0),
+      },
+      orders: orderCounts,
+      recentOrders: recentOrders.slice(0, 6),
+      lowStockProducts,
+    };
+  });
+}
+
+export function getProductBlobUrlByFilename(filename: string, activeOnly = false) {
+  return withDatabase(async (client) => {
+    const activeCondition = activeOnly ? "status = 'active' AND " : "";
+    const { rows } = await client.query(
+      `SELECT image_url FROM products WHERE ${activeCondition}image_url LIKE $1 ORDER BY updated_at DESC LIMIT 1`,
+      [`%/${filename}`],
+    );
+    const imageUrl = rows[0] ? text(rows[0], "image_url") : "";
+    return blobFilename(imageUrl) === filename ? imageUrl : null;
+  });
 }

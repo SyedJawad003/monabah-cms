@@ -1,45 +1,28 @@
-import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
 import { connection } from "next/server";
-import { uploadsDir, listProducts } from "@/lib/db";
+import { getProductBlobUrlByFilename } from "@/lib/db";
+import { errorResponse } from "@/lib/http";
 
 const filenamePattern =
-  /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.(png|jpg|webp)$/;
-const contentTypes: Record<string, string> = {
-  png: "image/png",
-  jpg: "image/jpeg",
-  webp: "image/webp",
-};
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(?:png|jpg|webp)$/;
 
 type RouteContext = { params: Promise<{ filename: string }> };
 
 export async function GET(_request: Request, context: RouteContext) {
-  await connection();
-  const { filename } = await context.params;
-  const match = filenamePattern.exec(filename);
-  if (!match) return new Response(null, { status: 404 });
-
-  const imageUrl = `/api/uploads/${filename}`;
-  const isPublished = listProducts({ status: "active" }).some(
-    (product) => product.imageUrl === imageUrl,
-  );
-  if (!isPublished) return new Response(null, { status: 404 });
-
-  let bytes: Buffer;
   try {
-    bytes = await readFile(resolve(uploadsDir, filename));
-  } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") {
-      return new Response(null, { status: 404 });
-    }
-    throw error;
-  }
+    await connection();
+    const { filename } = await context.params;
+    if (!filenamePattern.test(filename)) return new Response(null, { status: 404 });
+    const imageUrl = await getProductBlobUrlByFilename(filename, true);
+    if (!imageUrl) return new Response(null, { status: 404 });
 
-  return new Response(new Uint8Array(bytes), {
-    headers: {
-      "Content-Type": contentTypes[match[2]],
-      "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
-      "X-Content-Type-Options": "nosniff",
-    },
-  });
+    return new Response(null, {
+      status: 307,
+      headers: {
+        Location: imageUrl,
+        "Cache-Control": "public, max-age=60, stale-while-revalidate=300",
+      },
+    });
+  } catch (error) {
+    return errorResponse(error);
+  }
 }

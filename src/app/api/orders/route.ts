@@ -28,7 +28,7 @@ export async function GET(request: Request) {
   try {
     await requireAdmin();
     const status = new URL(request.url).searchParams.get("status") ?? undefined;
-    return Response.json(listOrders(status));
+    return Response.json(await listOrders(status));
   } catch (error) {
     return errorResponse(error);
   }
@@ -43,7 +43,7 @@ export async function POST(request: Request) {
     } catch {
       throw new HttpError(400, "Send valid order details.");
     }
-    return Response.json(createOrder(parseNewOrder(body)), { status: 201 });
+    return Response.json(await createOrder(parseNewOrder(body)), { status: 201 });
   } catch (error) {
     return errorResponse(error);
   }

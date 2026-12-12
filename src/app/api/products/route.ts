@@ -6,7 +6,7 @@ export async function GET(request: Request) {
   try {
     await requireAdmin();
     const params = new URL(request.url).searchParams;
-    return Response.json(listProducts({
+    return Response.json(await listProducts({
       query: params.get("q")?.slice(0, 100) ?? undefined,
       category: params.get("category") ?? undefined,
       status: params.get("status") ?? undefined,
@@ -25,7 +25,7 @@ export async function POST(request: Request) {
     } catch {
       throw new HttpError(400, "Send valid product details.");
     }
-    return Response.json(saveProduct(parseProductInput(body)), { status: 201 });
+    return Response.json(await saveProduct(parseProductInput(body)), { status: 201 });
   } catch (error) {
     return errorResponse(error);
   }

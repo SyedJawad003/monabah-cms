@@ -1,7 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
-import { uploadsDir } from "@/lib/db";
+import { put } from "@vercel/blob";
 import { errorResponse, HttpError, requireAdmin } from "@/lib/http";
 
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -31,9 +29,16 @@ export async function POST(request: Request) {
     const bytes = Buffer.from(await file.arrayBuffer());
     const extension = imageExtension(bytes);
     if (!extension) throw new HttpError(400, "Use a JPEG, PNG, or WebP image.");
+    const token = process.env.BLOB_READ_WRITE_TOKEN;
+    if (!token) throw new Error("BLOB_READ_WRITE_TOKEN is not configured for the MONABAH CMS.");
     const filename = `${randomUUID()}.${extension}`;
-    await writeFile(resolve(uploadsDir, filename), bytes, { flag: "wx" });
-    return Response.json({ imageUrl: `/api/uploads/${filename}` }, { status: 201 });
+    const blob = await put(filename, bytes, {
+      access: "public",
+      addRandomSuffix: false,
+      contentType: extension === "jpg" ? "image/jpeg" : `image/${extension}`,
+      token,
+    });
+    return Response.json({ imageUrl: blob.url }, { status: 201 });
   } catch (error) {
     return errorResponse(error);
   }

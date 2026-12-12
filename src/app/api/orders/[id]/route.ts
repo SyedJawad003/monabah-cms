@@ -9,7 +9,7 @@ export async function GET(_request: Request, context: RouteContext) {
   try {
     await requireAdmin();
     const { id } = await context.params;
-    const order = getOrder(id);
+    const order = await getOrder(id);
     if (!order) throw new HttpError(404, "Order not found.");
     return Response.json(order);
   } catch (error) {
@@ -34,7 +34,7 @@ export async function PATCH(request: Request, context: RouteContext) {
       ? null
       : typeof body.trackingNumber === "string" ? body.trackingNumber.trim() : "";
     if (trackingNumber && trackingNumber.length > 100) throw new HttpError(400, "Tracking number must be 100 characters or fewer.");
-    return Response.json(transitionOrder(id, body.status as OrderStatus, trackingNumber || null));
+    return Response.json(await transitionOrder(id, body.status as OrderStatus, trackingNumber || null));
   } catch (error) {
     return errorResponse(error);
   }

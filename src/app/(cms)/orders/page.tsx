@@ -4,6 +4,6 @@ import { listOrders } from "@/lib/db";
 
 export const metadata: Metadata = { title: "Orders" };
 
-export default function OrdersPage() {
-  return <OrderManager orders={listOrders()} />;
+export default async function OrdersPage() {
+  return <OrderManager orders={await listOrders()} />;
 }

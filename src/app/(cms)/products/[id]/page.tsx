@@ -7,13 +7,13 @@ type PageProps = { params: Promise<{ id: string }> };
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { id } = await params;
-  const product = getProduct(id);
+  const product = await getProduct(id);
   return { title: product ? `Edit ${product.name}` : "Product not found" };
 }
 
 export default async function EditProductPage({ params }: PageProps) {
   const { id } = await params;
-  const product = getProduct(id);
+  const product = await getProduct(id);
   if (!product) notFound();
   return <ProductForm product={product} />;
 }

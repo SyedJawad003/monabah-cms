@@ -4,6 +4,7 @@ import { listProducts } from "@/lib/db";
 
 export const metadata: Metadata = { title: "Create order" };
 
-export default function NewOrderPage() {
-  return <OrderForm products={listProducts({ status: "active" }).filter((product) => product.stock > 0)} />;
+export default async function NewOrderPage() {
+  const products = (await listProducts({ status: "active" })).filter((product) => product.stock > 0);
+  return <OrderForm products={products} />;
 }

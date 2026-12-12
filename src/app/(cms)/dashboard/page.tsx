@@ -6,8 +6,8 @@ import { formatDate, formatMoney, titleCase } from "@/lib/format";
 
 export const metadata: Metadata = { title: "Overview" };
 
-export default function DashboardPage() {
-  const data = getDashboardData();
+export default async function DashboardPage() {
+  const data = await getDashboardData();
 
   return (
     <div className="page-stack">
