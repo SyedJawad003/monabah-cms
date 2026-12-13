@@ -54,7 +54,7 @@ export default function LoginForm() {
             {busy ? "Signing in..." : "Sign in"}
           </button>
         </form>
-        <p className="login-footnote">Store catalog connected · checkout orders are still handled by email</p>
+        <p className="login-footnote">Store catalog connected · customer checkouts appear in order management</p>
       </div>
     </main>
   );

@@ -6,6 +6,7 @@ import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { formatMoney } from "@/lib/format";
 import type { Product } from "@/lib/types";
+import ProductImporter from "@/components/product-importer";
 
 export default function ProductManager({ products }: { products: Product[] }) {
   const router = useRouter();
@@ -45,6 +46,8 @@ export default function ProductManager({ products }: { products: Product[] }) {
         <div><p className="eyebrow">Catalog</p><h1>All <em>products.</em></h1><p className="page-subtitle">Create pieces, update pricing, and keep stock accurate.</p></div>
         <Link className="button button--dark" href="/products/new">Add product <span aria-hidden="true">+</span></Link>
       </div>
+
+      <ProductImporter />
 
       <div className="toolbar">
         <label className="search-field">

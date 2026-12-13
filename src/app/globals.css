@@ -410,6 +410,16 @@ a { color: inherit; text-decoration: none; }
 .filter-tabs button:hover, .filter-tabs button.is-active { background: var(--ink); color: var(--white); }
 .filter-tabs button small { color: var(--gold-light); font-size: 8px; }
 .toolbar-count { margin-left: auto; color: var(--muted); font-size: 9px; white-space: nowrap; }
+.product-import-panel { display: grid; gap: 14px; padding: 18px; }
+.product-import-panel h2 { margin: 3px 0 0; font-family: Georgia, "Times New Roman", serif; font-size: 19px; font-weight: 400; }
+.product-import-help, .product-import-summary { margin: 6px 0 0; color: var(--muted); font-size: 9px; line-height: 1.6; }
+.product-import-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.product-import-file { position: relative; overflow: hidden; }
+.product-import-file input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.product-import-preview, .product-import-issues { border-top: 1px solid var(--line); padding-top: 10px; color: var(--muted); font-size: 9px; line-height: 1.6; }
+.product-import-preview ul, .product-import-issues { margin: 5px 0 0; padding-left: 18px; }
+.product-import-preview small { font-size: 8px; }
+.product-import-issues { color: var(--red); }
 .product-table-panel { min-height: 230px; }
 .product-table { min-width: 760px; }
 .product-cell { display: flex; min-width: 180px; align-items: center; gap: 10px; }
@@ -460,6 +470,7 @@ a { color: inherit; text-decoration: none; }
 
 .order-status-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 .order-status-card { display: flex; min-height: 70px; align-items: center; gap: 10px; padding: 0 15px; border: 1px solid var(--line); background: var(--white); cursor: pointer; text-align: left; }
+.order-live-sync { margin: -8px 0 0; color: var(--muted); font-size: 9px; }
 .order-status-card:hover, .order-status-card.is-selected { border-color: var(--gold); box-shadow: inset 0 -2px var(--gold); }
 .order-status-card > span:nth-child(2) { color: #59574f; font-size: 9px; }
 .order-status-card strong { margin-left: auto; font-family: Georgia, "Times New Roman", serif; font-size: 23px; font-weight: 400; }

@@ -9,6 +9,7 @@ import type {
   OrderItem,
   OrderStatus,
   OrderSummary,
+  PaymentMethod,
   Product,
   ProductCategory,
   ProductStatus,
@@ -97,11 +98,18 @@ async function initializeSchema(client: PoolClient) {
       CREATE TABLE IF NOT EXISTS orders (
         id TEXT PRIMARY KEY,
         customer_name TEXT NOT NULL,
+        full_name TEXT,
         email TEXT NOT NULL,
         phone TEXT NOT NULL,
         shipping_address TEXT NOT NULL,
+        street_address TEXT,
+        city TEXT,
+        postal_code TEXT,
         status TEXT NOT NULL CHECK (status IN ('processing', 'shipped', 'delivered', 'cancelled')),
         subtotal_cents BIGINT NOT NULL CHECK (subtotal_cents >= 0),
+        total_cents BIGINT CHECK (total_cents >= 0),
+        payment_method TEXT NOT NULL DEFAULT 'cash_on_delivery' CHECK (payment_method IN ('cash_on_delivery', 'bank_transfer', 'easypaisa')),
+        tracking_token_hash TEXT UNIQUE,
         tracking_number TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -110,20 +118,69 @@ async function initializeSchema(client: PoolClient) {
       )
     `);
     await client.query(`
+      ALTER TABLE orders
+      ADD COLUMN IF NOT EXISTS payment_method TEXT NOT NULL DEFAULT 'cash_on_delivery'
+      CHECK (payment_method IN ('cash_on_delivery', 'bank_transfer', 'easypaisa'))
+    `);
+    await client.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS full_name TEXT");
+    await client.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS street_address TEXT");
+    await client.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS city TEXT");
+    await client.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS postal_code TEXT");
+    await client.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS total_cents BIGINT");
+    await client.query(`
+      UPDATE orders
+      SET full_name = COALESCE(NULLIF(full_name, ''), customer_name),
+          street_address = COALESCE(NULLIF(street_address, ''), shipping_address),
+          total_cents = COALESCE(total_cents, subtotal_cents)
+      WHERE full_name IS NULL OR street_address IS NULL OR total_cents IS NULL
+    `);
+    await client.query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS tracking_token_hash TEXT");
+    await client.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS orders_tracking_token_hash
+      ON orders(tracking_token_hash)
+      WHERE tracking_token_hash IS NOT NULL
+    `);
+    await client.query(`
       CREATE TABLE IF NOT EXISTS order_items (
         id TEXT PRIMARY KEY,
         order_id TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
         product_id TEXT REFERENCES products(id) ON DELETE SET NULL,
+        product_slug TEXT NOT NULL DEFAULT '',
         product_name TEXT NOT NULL,
+        name TEXT NOT NULL DEFAULT '',
         sku TEXT NOT NULL,
+        option_label TEXT NOT NULL DEFAULT '',
+        variant TEXT NOT NULL DEFAULT '',
         quantity INTEGER NOT NULL CHECK (quantity > 0),
         unit_price_cents BIGINT NOT NULL CHECK (unit_price_cents >= 0),
+        price_cents BIGINT CHECK (price_cents >= 0),
         sort_order INTEGER NOT NULL DEFAULT 0
       )
     `);
     await client.query(`
       ALTER TABLE order_items
       ADD COLUMN IF NOT EXISTS sort_order INTEGER NOT NULL DEFAULT 0
+    `);
+    await client.query(`
+      ALTER TABLE order_items
+      ADD COLUMN IF NOT EXISTS option_label TEXT NOT NULL DEFAULT ''
+    `);
+    await client.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS product_slug TEXT NOT NULL DEFAULT ''");
+    await client.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS name TEXT NOT NULL DEFAULT ''");
+    await client.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS variant TEXT NOT NULL DEFAULT ''");
+    await client.query("ALTER TABLE order_items ADD COLUMN IF NOT EXISTS price_cents BIGINT");
+    await client.query(`
+      UPDATE order_items AS item
+      SET product_slug = product.slug
+      FROM products AS product
+      WHERE item.product_id = product.id AND item.product_slug = ''
+    `);
+    await client.query(`
+      UPDATE order_items
+      SET name = COALESCE(NULLIF(name, ''), product_name),
+          variant = COALESCE(NULLIF(variant, ''), option_label),
+          price_cents = COALESCE(price_cents, unit_price_cents)
+      WHERE name = '' OR variant = '' OR price_cents IS NULL
     `);
     await client.query(`
       CREATE TABLE IF NOT EXISTS inventory_movements (
@@ -230,14 +287,26 @@ function toProduct(row: DbRow): Product {
 }
 
 function toOrderSummary(row: DbRow): OrderSummary {
+  const streetAddress = nullableText(row, "street_address");
+  const city = nullableText(row, "city");
+  const postalCode = nullableText(row, "postal_code");
   return {
     id: text(row, "id"),
-    customerName: text(row, "customer_name"),
+    customerName: text(row, "full_name") || text(row, "customer_name"),
     email: text(row, "email"),
     phone: text(row, "phone"),
-    shippingAddress: text(row, "shipping_address"),
+    shippingAddress: streetAddress
+      ? [streetAddress, city, postalCode].filter(Boolean).join(", ")
+      : text(row, "shipping_address"),
+    streetAddress: streetAddress ?? text(row, "shipping_address"),
+    city,
+    postalCode,
     status: text(row, "status") as OrderStatus,
+    paymentMethod: text(row, "payment_method") as PaymentMethod,
     subtotalCents: numeric(row, "subtotal_cents"),
+    totalCents: row.total_cents === null || row.total_cents === undefined
+      ? numeric(row, "subtotal_cents")
+      : numeric(row, "total_cents"),
     trackingNumber: nullableText(row, "tracking_number"),
     itemCount: numeric(row, "item_count"),
     createdAt: text(row, "created_at"),
@@ -251,10 +320,14 @@ function toOrderItem(row: DbRow): OrderItem {
   return {
     id: text(row, "id"),
     productId: nullableText(row, "product_id"),
-    productName: text(row, "product_name"),
+    productSlug: text(row, "product_slug"),
+    productName: text(row, "name") || text(row, "product_name"),
     sku: text(row, "sku"),
+    optionLabel: text(row, "variant") || text(row, "option_label"),
     quantity: numeric(row, "quantity"),
-    unitPriceCents: numeric(row, "unit_price_cents"),
+    unitPriceCents: row.price_cents === null || row.price_cents === undefined
+      ? numeric(row, "unit_price_cents")
+      : numeric(row, "price_cents"),
   };
 }
 
@@ -393,6 +466,86 @@ export async function saveProduct(input: ProductInput, id?: string) {
   }
 }
 
+export async function importProducts(inputs: ProductInput[]) {
+  try {
+    return await withTransaction(async (client) => {
+      const timestamp = new Date().toISOString();
+      const existingRows = await client.query(
+        "SELECT * FROM products WHERE sku = ANY($1::text[]) OR slug = ANY($2::text[]) FOR UPDATE",
+        [inputs.map((input) => input.sku), inputs.map((input) => input.slug)],
+      );
+      const productsBySku = new Map<string, Product>();
+      const productsBySlug = new Map<string, Product>();
+      for (const row of existingRows.rows) {
+        const product = toProduct(row);
+        productsBySku.set(product.sku, product);
+        productsBySlug.set(product.slug, product);
+      }
+
+      let created = 0;
+      let updated = 0;
+      for (const input of inputs) {
+        const existing = productsBySku.get(input.sku);
+        const slugOwner = productsBySlug.get(input.slug);
+        if (slugOwner && slugOwner.id !== existing?.id) {
+          throw new HttpError(409, `The product URL "${input.slug}" is already assigned to another SKU. No products were imported.`);
+        }
+
+        if (existing) {
+          const result = await client.query(`
+            UPDATE products
+            SET sku = $1, slug = $2, name = $3, category = $4, description = $5, price_cents = $6::bigint,
+                stock = $7::integer, image_url = $8, status = $9, updated_at = $10
+            WHERE id = $11
+            RETURNING *
+          `, [
+            input.sku, input.slug, input.name, input.category, input.description,
+            Number(input.priceCents), Number(input.stock), input.imageUrl, input.status, timestamp, existing.id,
+          ]);
+          if (!result.rows[0]) throw new HttpError(404, `Product with SKU ${input.sku} was not found.`);
+          const product = toProduct(result.rows[0]);
+          if (existing.stock !== input.stock) {
+            await client.query(`
+              INSERT INTO inventory_movements (id, product_id, product_name, adjustment, reason, created_at)
+              VALUES ($1, $2, $3, $4::integer, $5, $6)
+            `, [randomUUID(), product.id, product.name, Number(input.stock - existing.stock), "CSV product import", timestamp]);
+          }
+          if (existing.slug !== product.slug && productsBySlug.get(existing.slug)?.id === existing.id) {
+            productsBySlug.delete(existing.slug);
+          }
+          productsBySku.set(product.sku, product);
+          productsBySlug.set(product.slug, product);
+          updated += 1;
+          continue;
+        }
+
+        const id = randomUUID();
+        const result = await client.query(`
+          INSERT INTO products
+            (id, sku, slug, name, category, description, price_cents, stock, image_url, status, created_at, updated_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7::bigint, $8::integer, $9, $10, $11, $12)
+          RETURNING *
+        `, [
+          id, input.sku, input.slug, input.name, input.category, input.description,
+          Number(input.priceCents), Number(input.stock), input.imageUrl, input.status, timestamp, timestamp,
+        ]);
+        if (!result.rows[0]) throw new Error("The database did not return the imported product.");
+        const product = toProduct(result.rows[0]);
+        productsBySku.set(product.sku, product);
+        productsBySlug.set(product.slug, product);
+        created += 1;
+      }
+
+      return { created, updated };
+    });
+  } catch (error) {
+    if (isUniqueViolation(error)) {
+      throw new HttpError(409, "A product SKU or URL changed during import. No products were imported; refresh and try again.");
+    }
+    throw error;
+  }
+}
+
 export async function deleteProduct(id: string) {
   await withDatabase(async (client) => {
     const result = await client.query("DELETE FROM products WHERE id = $1", [id]);
@@ -451,8 +604,9 @@ export function createOrder(input: NewOrderInput) {
 
     await client.query(`
       INSERT INTO orders
-        (id, customer_name, email, phone, shipping_address, status, subtotal_cents, created_at, updated_at)
-      VALUES ($1, $2, $3, $4, $5, 'processing', $6::bigint, $7, $8)
+        (id, customer_name, full_name, email, phone, shipping_address, street_address, city, postal_code,
+         status, subtotal_cents, total_cents, created_at, updated_at)
+      VALUES ($1, $2, $2, $3, $4, $5, $5, '', '', 'processing', $6::bigint, $6::bigint, $7, $8)
     `, [
       orderId, input.customerName, input.email, input.phone, input.shippingAddress,
       Number(subtotal), timestamp, timestamp,
@@ -461,9 +615,9 @@ export function createOrder(input: NewOrderInput) {
     for (const [index, { product, quantity }] of items.entries()) {
       await client.query(`
         INSERT INTO order_items
-          (id, order_id, product_id, product_name, sku, quantity, unit_price_cents, sort_order)
-        VALUES ($1, $2, $3, $4, $5, $6::integer, $7::bigint, $8::integer)
-      `, [randomUUID(), orderId, product.id, product.name, product.sku, Number(quantity), Number(product.priceCents), Number(index)]);
+          (id, order_id, product_id, product_slug, product_name, name, sku, quantity, unit_price_cents, price_cents, sort_order)
+        VALUES ($1, $2, $3, $4, $5, $5, $6, $7::integer, $8::bigint, $8::bigint, $9::integer)
+      `, [randomUUID(), orderId, product.id, product.slug, product.name, product.sku, Number(quantity), Number(product.priceCents), Number(index)]);
       await client.query(
         "UPDATE products SET stock = stock - $1::integer, updated_at = $2 WHERE id = $3",
         [Number(quantity), timestamp, product.id],

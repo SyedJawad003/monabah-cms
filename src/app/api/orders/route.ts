@@ -28,7 +28,9 @@ export async function GET(request: Request) {
   try {
     await requireAdmin();
     const status = new URL(request.url).searchParams.get("status") ?? undefined;
-    return Response.json(await listOrders(status));
+    return Response.json(await listOrders(status), {
+      headers: { "Cache-Control": "no-store" },
+    });
   } catch (error) {
     return errorResponse(error);
   }
